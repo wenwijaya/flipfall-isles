@@ -1,28 +1,71 @@
 <!doctype html>
 <html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Flipfall Isles</title>
-<link rel="icon" href="data:,">
-<meta name="description" content="Flipfall Isles: a 2D voxel sky-island sandbox. Mine, build, then press G to flip gravity and fall up onto the mirrored island overhead.">
-<style>
-  html, body { margin: 0; height: 100%; overflow: hidden; background: #12172a; }
-  body { display: grid; place-items: center; }
-  #game {
-    width: 100vw; height: 100vh;
-    max-width: 100vw; max-height: 100vh;
-    object-fit: contain;
-    display: block;
-    touch-action: none;
-    outline: none;
-    cursor: crosshair;
-    background: #12172a;
-  }
-</style>
-</head>
-<body>
-<canvas id="game" width="1280" height="720" tabindex="0" aria-label="Flipfall Isles: mine and build on floating sky-islands, press G to flip gravity and reach the upside-down isle above"></canvas>
-<script type="module" src="./src/main.js"></script>
-</body>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#080817" />
+    <meta
+      name="description"
+      content="Flipfall Isles — a 2D pixel-art voxel sandbox on floating sky-isles. Press G to flip gravity and dig sunstones out of both halves of the mirror world."
+    />
+    <title>Flipfall Isles</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23120c22'/%3E%3Cpath d='M16 4l9 7-3.5 13L16 28l-5.5-4L7 11z' fill='%23ffcf6b' stroke='%23ff8f3d' stroke-width='2'/%3E%3Cpath d='M16 8l4 4-4 4-4-4z' fill='%23fff6c9'/%3E%3C/svg%3E"
+    />
+    <style>
+      :root {
+        color-scheme: dark;
+        background: #080817;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #080817;
+        overscroll-behavior: none;
+      }
+      body {
+        font-family: 'DejaVu Sans', 'Trebuchet MS', sans-serif;
+        color: #f6e8cf;
+        user-select: none;
+        -webkit-user-select: none;
+        touch-action: none;
+      }
+      #game {
+        display: block;
+        width: 100vw;
+        height: 100vh;
+        outline: none;
+        cursor: crosshair;
+        image-rendering: pixelated;
+        image-rendering: crisp-edges;
+      }
+      #game:focus-visible {
+        outline: 1px solid rgba(255, 207, 107, 0.35);
+        outline-offset: -1px;
+      }
+      noscript {
+        position: absolute;
+        inset: 0;
+        display: grid;
+        place-items: center;
+        padding: 2rem;
+        text-align: center;
+        font-size: 1.1rem;
+        background: #080817;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="game" width="1280" height="720" tabindex="0" aria-label="Flipfall Isles game"></canvas>
+    <noscript>Flipfall Isles needs JavaScript enabled to run.</noscript>
+    <script type="module" src="./src/main.js"></script>
+  </body>
 </html>

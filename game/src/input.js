@@ -1,92 +1,105 @@
-// Keyboard and mouse. Held keys walk, jump and mine; the mouse aims at a tile; digits 1 to 6 pick
-// a hotbar block. One-shot presses (start, pause, restart, flip, mute) are queued as flags and
-// taken once by the loop.
+// Keyboard and mouse collection. The Input object owns no game rules: it keeps
+// the held keys, the pointer's canvas position and its buttons, and hands the
+// discrete presses (flip, pause, restart, hotbar) straight to the game.
 
-export const ACTION_CONFIRM = 1;
-export const ACTION_PAUSE = 2;
-export const ACTION_RESTART = 4;
-export const ACTION_FLIP = 8;
-export const ACTION_MUTE = 16;
+const MOVE_KEYS = new Set(['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'KeyW', 'KeyA', 'KeyS', 'KeyD']);
+const NOT_HELD = new Set(['KeyG', 'KeyP', 'KeyR', 'Enter', 'Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5', 'Digit6']);
 
-export function createInput(canvas, view) {
-  const held = new Set();
-  const mouse = { x: view.width / 2, y: view.height / 2, dig: false, place: false };
-  let actions = 0;
-  let slot = -1;
+export class Input {
+  constructor(canvas, game) {
+    this.canvas = canvas;
+    this.game = game;
+    this.keys = new Set();
+    this.jumpQueued = false;
+    this.mouse = { x: 0, y: 0, left: false, right: false, inside: false };
+    // A quick click can go down and up between two frames; these keep it.
+    this.clickedLeft = false;
+    this.clickedRight = false;
+    this.attached = false;
+    this.attach();
+  }
 
-  window.addEventListener('keydown', (event) => {
-    if (event.repeat) {
-      if (event.code.startsWith('Arrow') || event.code === 'Space') event.preventDefault();
-      return;
+  attach() {
+    if (this.attached) return;
+    this.attached = true;
+
+    window.addEventListener('keydown', (e) => this.onKeyDown(e));
+    window.addEventListener('keyup', (e) => this.keys.delete(e.code));
+    window.addEventListener('blur', () => this.clear());
+
+    this.canvas.addEventListener('mousemove', (e) => this.trackPointer(e));
+    this.canvas.addEventListener('mousedown', (e) => this.onPointerDown(e));
+    window.addEventListener('mouseup', (e) => this.onPointerUp(e));
+    this.canvas.addEventListener('mouseleave', () => {
+      this.mouse.inside = false;
+    });
+    this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+    this.canvas.addEventListener('pointerdown', () => this.game.audio.unlock());
+  }
+
+  onKeyDown(e) {
+    if (MOVE_KEYS.has(e.code)) e.preventDefault();
+    if (NOT_HELD.has(e.code)) e.preventDefault();
+    this.keys.add(e.code);
+    if (e.repeat) return;
+    if (e.code === 'Space' || e.code === 'KeyW') this.jumpQueued = true;
+    this.game.audio.unlock();
+    this.game.onKey(e.code);
+  }
+
+  trackPointer(e) {
+    const rect = this.canvas.getBoundingClientRect();
+    this.mouse.x = e.clientX - rect.left;
+    this.mouse.y = e.clientY - rect.top;
+    this.mouse.inside = true;
+  }
+
+  onPointerDown(e) {
+    e.preventDefault();
+    this.trackPointer(e);
+    this.game.audio.unlock();
+    if (e.button === 0) {
+      this.mouse.left = true;
+      this.clickedLeft = true;
     }
-    if (event.code === 'Space' || event.code === 'Enter') actions |= ACTION_CONFIRM;
-    if (event.code === 'KeyP' || event.code === 'Escape') actions |= ACTION_PAUSE;
-    if (event.code === 'KeyR') actions |= ACTION_RESTART;
-    if (event.code === 'KeyG') actions |= ACTION_FLIP;
-    if (event.code === 'KeyM') actions |= ACTION_MUTE;
-    if (/^Digit[1-6]$/.test(event.code)) slot = Number(event.code.slice(5)) - 1;
-    held.add(event.code);
-    if (event.code.startsWith('Arrow') || event.code === 'Space') event.preventDefault();
-  });
-  window.addEventListener('keyup', (event) => {
-    held.delete(event.code);
-  });
-  window.addEventListener('blur', () => {
-    held.clear();
-    mouse.dig = false;
-  });
+    if (e.button === 2) {
+      this.mouse.right = true;
+      this.clickedRight = true;
+    }
+    this.game.onPointerDown(e.button);
+  }
 
-  canvas.addEventListener('contextmenu', (event) => event.preventDefault());
-  canvas.addEventListener('pointermove', (event) => {
-    const box = canvas.getBoundingClientRect();
-    mouse.x = ((event.clientX - box.left) / box.width) * view.width;
-    mouse.y = ((event.clientY - box.top) / box.height) * view.height;
-  });
-  canvas.addEventListener('pointerdown', (event) => {
-    canvas.focus?.();
-    actions |= ACTION_CONFIRM;
-    if (event.button === 0) mouse.dig = true;
-    if (event.button === 2) mouse.place = true;
-  });
-  window.addEventListener('pointerup', (event) => {
-    if (event.button === 0) mouse.dig = false;
-  });
-  canvas.addEventListener('pointerleave', () => {
-    mouse.dig = false;
-  });
+  onPointerUp(e) {
+    if (e.button === 0) this.mouse.left = false;
+    if (e.button === 2) this.mouse.right = false;
+  }
 
-  return {
-    mouse,
-    move() {
-      const left = held.has('KeyA') || held.has('ArrowLeft');
-      const right = held.has('KeyD') || held.has('ArrowRight');
-      return (right ? 1 : 0) - (left ? 1 : 0);
-    },
-    jump() {
-      return held.has('KeyW') || held.has('ArrowUp') || held.has('Space');
-    },
-    /** True while the left button is down: hold to mine. */
-    digging() {
-      return mouse.dig;
-    },
-    takePlace() {
-      const placed = mouse.place;
-      mouse.place = false;
-      return placed;
-    },
-    takeSlot() {
-      const taken = slot;
-      slot = -1;
-      return taken;
-    },
-    takeActions() {
-      const taken = actions;
-      actions = 0;
-      return taken;
-    },
-    clearMouse() {
-      mouse.dig = false;
-      mouse.place = false;
-    },
-  };
+  axis() {
+    const left = this.keys.has('KeyA') || this.keys.has('ArrowLeft');
+    const right = this.keys.has('KeyD') || this.keys.has('ArrowRight');
+    return (right ? 1 : 0) - (left ? 1 : 0);
+  }
+
+  consumeJump() {
+    const queued = this.jumpQueued;
+    this.jumpQueued = false;
+    return queued;
+  }
+
+  /** The mouse buttons pressed since the last frame, held or not. */
+  consumeClicks() {
+    const clicks = { left: this.clickedLeft, right: this.clickedRight };
+    this.clickedLeft = false;
+    this.clickedRight = false;
+    return clicks;
+  }
+
+  clear() {
+    this.keys.clear();
+    this.mouse.left = false;
+    this.mouse.right = false;
+    this.clickedLeft = false;
+    this.clickedRight = false;
+    this.jumpQueued = false;
+  }
 }

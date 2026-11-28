@@ -4,75 +4,50 @@
 
 # Flipfall Isles
 
-A 2D pixel-art voxel sandbox set among floating sky-islands. Walk the isles, mine their turf, soil,
-stone and cloud, build with what you dig up, hunt down six buried sunstones, then step into the sky
-portal they open. Three lives, a storm of dark clouds below, and a whole second island hanging
-upside-down overhead.
+A 2D pixel-art voxel sandbox on two floating sky-isles, built as plain HTML,
+CSS and JavaScript on one `<canvas>` — no build step, no libraries, no network
+requests. Every block, sprite and sound is drawn or synthesized by the game
+itself.
 
-Plain HTML, CSS and JavaScript on one `<canvas>`: no build step, no library, no network request.
+## The twist
 
-![The title screen](screenshots/1-start.jpg)
+The isles are a mirror pair: one hangs right way up, the other upside-down
+overhead. Press **G** and gravity flips — you fall *up*, the view turns over,
+and you land on the underside of the mirrored isle. Sunstones are buried in
+both halves of the pair, so the only way to gather all six is to flip, dig,
+and flip again.
 
-## The twist: flip gravity
-
-Press **G** and gravity reverses. The world tips over — the camera mirrors vertically, the sky turns
-to dusk and the whole view is momentarily upside-down — and the miner falls *up*, landing on the
-underside of the mirrored isle above. Half the sunstones are buried up there, and the sand on that
-island's ceiling starts to pour in whichever direction gravity currently points.
-
-Press **G** again to fall back down to the sunny main isle. The trick is that on the ceiling you
-mine and build exactly as before: same reach, same rules, just inverted.
-
-![Mining and building](screenshots/2-play.jpg)
-![Gravity flipped - the mirrored isle overhead](screenshots/3-flip.jpg)
+Six sunstones wake the sky portal on the lower isle. Step through it to win.
+Fall out of the isles into the storm and you lose a heart; lose all three and
+the isles go quiet.
 
 ## Controls
 
-| Key | Action |
+| Input | Action |
 | --- | --- |
-| `A` / `D` or `←` / `→` | Walk |
-| `W`, `↑` or `Space` | Jump |
+| `A` / `D` or `←` / `→` | Move |
+| `Space` / `W` | Jump |
+| Left click | Mine the block under the cursor |
+| Right click | Place the selected block |
+| `1`–`6` | Pick a hotbar block |
 | `G` | Flip gravity |
-| Hold left mouse | Mine the block under the cursor |
-| Right mouse | Place the selected block |
-| `1` – `6` | Pick a block from your pack |
+| `P` | Pause |
 | `R` | Restart |
-| `P` / `Esc` | Pause |
-| `M` | Mute |
 
-## Running it
+## Run it
 
-Serve the `game/` folder with any static file server. The repository includes one that uses only the
-Node standard library:
-
-```bash
-node serve.ts            # http://localhost:8080
-node serve.ts --port 9000
+```sh
+node serve.ts            # serves game/ on http://localhost:8080
 ```
 
-Or open `game/index.html` through a local server of your choice — ES modules need `http://`, not
-`file://`.
+Then open <http://localhost:8080>. Or serve `game/` with any static file
+server. A screenshot scene can be staged with
+`?shot=start|play|flip|end&seed=7`.
 
-Add `?seed=N` to pick a different island, and `?shot=start|play|flip|end` to stage one of the scenes
-used for the screenshots (the page sets `window.__shotReady` when the frame is painted).
+The hand-in program writes the make.fun dossier:
 
-## Hand-in
-
-```bash
+```sh
 mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 ```
 
-This copies `game/` and `screenshots/` into `out/` and writes `out/dossier.json`.
-
-## Screenshots
-
-| | |
-| --- | --- |
-| ![Start](screenshots/1-start.jpg) | ![Play](screenshots/2-play.jpg) |
-| ![Flip](screenshots/3-flip.jpg) | ![End](screenshots/4-end.jpg) |
-
-## License
-
-MIT — see [LICENSE](LICENSE).
-
-Built with [make.fun](https://make.fun) · referral code `de3tegw5`
+Referral code: **de3tegw5**

@@ -1,127 +1,137 @@
-// Every sound in Flipfall Isles is synthesised with the Web Audio API: a mined block's thock, a
-// placed block's click, the flip whoosh, the sunstone chime, the win arpeggio and the hurt thud.
-// No audio files, no network. The context opens on the first click or key press.
+// All of Flipfall Isles' sound is synthesized here with the Web Audio API:
+// short shaped blips for mining and building, a rising whoosh for the flip,
+// a sunstone chime, and small fanfares for winning and losing. No files.
 
-export function createAudio() {
-  let ctx = null;
-  let master = null;
-  let noise = null;
-  let muted = false;
-
-  function unlock() {
-    if (!ctx) {
-      const Ctor = window.AudioContext || window.webkitAudioContext;
-      if (!Ctor) return;
-      ctx = new Ctor();
-      master = ctx.createGain();
-      master.gain.value = muted ? 0 : 0.42;
-      master.connect(ctx.destination);
-      noise = makeNoise(ctx);
-    }
-    if (ctx.state === 'suspended') ctx.resume();
+export class Audio {
+  constructor() {
+    this.ctx = null;
+    this.master = null;
+    this.muted = false;
   }
 
-  function makeNoise(context) {
-    const seconds = 1;
-    const buffer = context.createBuffer(1, context.sampleRate * seconds, context.sampleRate);
-    const data = buffer.getChannelData(0);
-    let last = 0;
-    for (let i = 0; i < data.length; i += 1) {
-      const white = Math.random() * 2 - 1;
-      last = (last + white * 0.4) * 0.7;
-      data[i] = last;
+  /** Browsers start audio suspended; call this from the first real input. */
+  unlock() {
+    if (this.ctx) {
+      if (this.ctx.state === 'suspended') this.ctx.resume();
+      return;
     }
-    return buffer;
+    const Ctor = window.AudioContext || window.webkitAudioContext;
+    if (!Ctor) return;
+    this.ctx = new Ctor();
+    this.master = this.ctx.createGain();
+    this.master.gain.value = 0.32;
+    this.master.connect(this.ctx.destination);
   }
 
-  function tone({ freq, to = freq, dur = 0.2, type = 'sine', gain = 0.2, delay = 0, attack = 0.005 }) {
-    if (!ctx) return;
-    const t0 = ctx.currentTime + delay;
-    const osc = ctx.createOscillator();
-    const amp = ctx.createGain();
+  get now() {
+    return this.ctx ? this.ctx.currentTime : 0;
+  }
+
+  tone({ freq, endFreq = null, dur = 0.12, type = 'square', gain = 0.2, delay = 0, attack = 0.006, detune = 0 }) {
+    if (!this.ctx || this.muted) return;
+    const t = this.now + delay;
+    const osc = this.ctx.createOscillator();
+    const amp = this.ctx.createGain();
     osc.type = type;
-    osc.frequency.setValueAtTime(Math.max(20, freq), t0);
-    osc.frequency.exponentialRampToValueAtTime(Math.max(20, to), t0 + dur);
-    amp.gain.setValueAtTime(0.0001, t0);
-    amp.gain.exponentialRampToValueAtTime(gain, t0 + attack);
-    amp.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-    osc.connect(amp).connect(master);
-    osc.start(t0);
-    osc.stop(t0 + dur + 0.02);
+    osc.frequency.setValueAtTime(freq, t);
+    if (detune) osc.detune.setValueAtTime(detune, t);
+    if (endFreq !== null && endFreq !== freq) osc.frequency.exponentialRampToValueAtTime(Math.max(20, endFreq), t + dur);
+    amp.gain.setValueAtTime(0.0001, t);
+    amp.gain.exponentialRampToValueAtTime(Math.max(0.0001, gain), t + attack);
+    amp.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    osc.connect(amp).connect(this.master);
+    osc.start(t);
+    osc.stop(t + dur + 0.03);
   }
 
-  function whoosh({ dur = 0.5, gain = 0.25, from = 300, to = 2400, q = 1.4, delay = 0 }) {
-    if (!ctx) return;
-    const t0 = ctx.currentTime + delay;
-    const src = ctx.createBufferSource();
-    src.buffer = noise;
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'bandpass';
-    filter.Q.value = q;
-    filter.frequency.setValueAtTime(from, t0);
-    filter.frequency.exponentialRampToValueAtTime(to, t0 + dur * 0.6);
-    filter.frequency.exponentialRampToValueAtTime(from * 1.2, t0 + dur);
-    const amp = ctx.createGain();
-    amp.gain.setValueAtTime(0.0001, t0);
-    amp.gain.exponentialRampToValueAtTime(gain, t0 + dur * 0.35);
-    amp.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-    src.connect(filter).connect(amp).connect(master);
-    src.start(t0);
-    src.stop(t0 + dur + 0.02);
+  noise({ dur = 0.12, gain = 0.1, delay = 0, filter = 900, sweepTo = null }) {
+    if (!this.ctx || this.muted) return;
+    const t = this.now + delay;
+    const len = Math.max(1, Math.floor(this.ctx.sampleRate * dur));
+    const buffer = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const src = this.ctx.createBufferSource();
+    src.buffer = buffer;
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(filter, t);
+    if (sweepTo) bp.frequency.exponentialRampToValueAtTime(Math.max(60, sweepTo), t + dur);
+    bp.Q.value = 0.9;
+    const amp = this.ctx.createGain();
+    amp.gain.setValueAtTime(gain, t);
+    amp.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    src.connect(bp).connect(amp).connect(this.master);
+    src.start(t);
   }
 
-  return {
-    unlock,
-    get muted() {
-      return muted;
-    },
-    toggleMute() {
-      muted = !muted;
-      if (master) master.gain.value = muted ? 0 : 0.42;
-      return muted;
-    },
-    /** A mined block: a low woody thock plus a bit of grit. */
-    mine(hard = 0.4) {
-      const base = 190 - hard * 70;
-      tone({ freq: base, to: base * 0.55, dur: 0.13, type: 'triangle', gain: 0.26 });
-      whoosh({ dur: 0.09, gain: 0.1, from: 900, to: 400, q: 0.7 });
-    },
-    /** A placed block: a bright click. */
-    place() {
-      whoosh({ dur: 0.07, gain: 0.13, from: 2200, to: 800, q: 1.1 });
-      tone({ freq: 420, to: 300, dur: 0.07, type: 'square', gain: 0.08 });
-    },
-    /** Gravity flipping: a long rising-then-falling wind. */
-    flip() {
-      whoosh({ dur: 0.62, gain: 0.3, from: 180, to: 2600, q: 1.1 });
-      tone({ freq: 120, to: 60, dur: 0.4, type: 'sine', gain: 0.16 });
-    },
-    /** A sunstone: a two-note crystal chime. */
-    gem() {
-      tone({ freq: 1046, to: 1046, dur: 0.28, type: 'sine', gain: 0.22 });
-      tone({ freq: 1568, to: 1568, dur: 0.4, type: 'sine', gain: 0.14, delay: 0.07 });
-      tone({ freq: 2093, to: 2093, dur: 0.5, type: 'triangle', gain: 0.06, delay: 0.14 });
-    },
-    /** The portal opening: a soft low bloom. */
-    open() {
-      tone({ freq: 130, to: 320, dur: 1.1, type: 'sine', gain: 0.2 });
-      tone({ freq: 262, to: 392, dur: 1.2, type: 'triangle', gain: 0.1, delay: 0.1 });
-    },
-    /** Winning: a four-note arpeggio. */
-    win() {
-      [523, 659, 784, 1046].forEach((f, i) => {
-        tone({ freq: f, to: f, dur: 0.34, type: 'triangle', gain: 0.18, delay: i * 0.13 });
-        tone({ freq: f * 2, to: f * 2, dur: 0.28, type: 'sine', gain: 0.06, delay: i * 0.13 });
-      });
-    },
-    /** Losing a life: a dull thud. */
-    hurt() {
-      tone({ freq: 150, to: 46, dur: 0.34, type: 'sine', gain: 0.3 });
-      whoosh({ dur: 0.2, gain: 0.14, from: 500, to: 120, q: 0.6 });
-    },
-    /** A soft step tick while walking. */
-    step() {
-      tone({ freq: 150 + Math.random() * 40, to: 90, dur: 0.05, type: 'triangle', gain: 0.045 });
-    },
-  };
+  mine(kind = 'stone') {
+    if (kind === 'wood') {
+      this.tone({ freq: 190, endFreq: 120, dur: 0.1, type: 'triangle', gain: 0.22 });
+      this.noise({ dur: 0.07, gain: 0.1, filter: 1200 });
+    } else if (kind === 'leaf') {
+      this.noise({ dur: 0.09, gain: 0.14, filter: 2600, sweepTo: 900 });
+    } else if (kind === 'cloud') {
+      this.tone({ freq: 520, endFreq: 260, dur: 0.14, type: 'sine', gain: 0.18 });
+    } else if (kind === 'soil') {
+      this.noise({ dur: 0.08, gain: 0.16, filter: 700, sweepTo: 300 });
+    } else {
+      this.tone({ freq: 320, endFreq: 180, dur: 0.07, type: 'square', gain: 0.12 });
+      this.noise({ dur: 0.06, gain: 0.13, filter: 1700, sweepTo: 600 });
+    }
+  }
+
+  place() {
+    this.tone({ freq: 150, endFreq: 96, dur: 0.09, type: 'triangle', gain: 0.24 });
+    this.noise({ dur: 0.05, gain: 0.07, filter: 600 });
+  }
+
+  jump() {
+    this.tone({ freq: 300, endFreq: 480, dur: 0.09, type: 'sine', gain: 0.1 });
+  }
+
+  flip() {
+    this.tone({ freq: 180, endFreq: 900, dur: 0.34, type: 'sawtooth', gain: 0.1 });
+    this.tone({ freq: 120, endFreq: 640, dur: 0.3, type: 'sine', gain: 0.12, delay: 0.02 });
+    this.noise({ dur: 0.4, gain: 0.1, filter: 400, sweepTo: 2200 });
+    this.tone({ freq: 880, endFreq: 1320, dur: 0.16, type: 'triangle', gain: 0.09, delay: 0.26 });
+  }
+
+  collect(step = 0) {
+    const base = 660 * Math.pow(2, step / 12);
+    this.tone({ freq: base, dur: 0.14, type: 'triangle', gain: 0.18 });
+    this.tone({ freq: base * 1.5, dur: 0.18, type: 'sine', gain: 0.12, delay: 0.05 });
+    this.tone({ freq: base * 2, dur: 0.24, type: 'sine', gain: 0.08, delay: 0.11 });
+  }
+
+  portal() {
+    const notes = [392, 523, 659, 784, 1046];
+    notes.forEach((f, i) => {
+      this.tone({ freq: f, dur: 0.5, type: 'sine', gain: 0.11, delay: i * 0.09 });
+      this.tone({ freq: f * 2, dur: 0.3, type: 'triangle', gain: 0.045, delay: i * 0.09 });
+    });
+  }
+
+  hurt() {
+    this.tone({ freq: 240, endFreq: 80, dur: 0.4, type: 'sawtooth', gain: 0.15 });
+    this.noise({ dur: 0.35, gain: 0.12, filter: 500, sweepTo: 120 });
+  }
+
+  win() {
+    const melody = [523, 659, 784, 1046, 1318, 1046, 1318];
+    melody.forEach((f, i) => {
+      this.tone({ freq: f, dur: 0.4, type: 'triangle', gain: 0.13, delay: i * 0.12 });
+      this.tone({ freq: f / 2, dur: 0.45, type: 'sine', gain: 0.09, delay: i * 0.12 });
+    });
+    this.tone({ freq: 1568, dur: 1.1, type: 'sine', gain: 0.08, delay: 0.95 });
+  }
+
+  lose() {
+    const melody = [440, 392, 330, 262, 196];
+    melody.forEach((f, i) => {
+      this.tone({ freq: f, dur: 0.5, type: 'triangle', gain: 0.12, delay: i * 0.16 });
+      this.tone({ freq: f / 2, dur: 0.55, type: 'sine', gain: 0.08, delay: i * 0.16 });
+    });
+    this.noise({ dur: 0.8, gain: 0.06, filter: 700, sweepTo: 120, delay: 0.2 });
+  }
 }

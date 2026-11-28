@@ -1,285 +1,265 @@
-// The island world: a seeded grid of blocks, 120 by 48 tiles, made of a main sky-isle, its
-// upside-down mirror overhead, a small drift isle to the east and a few cloud ledges. Also owns
-// what changes: mining, placing, sand settling in whichever way gravity points, and the sunstones.
+// The world of Flipfall Isles: a seeded pair of floating islands — one the right
+// way up, one its mirror hanging overhead — plus the storm bands above and below
+// and a buried scattering of sunstone. Blocks are a flat typed array, so mining
+// and building are two writes.
 
 import {
-  AIR, BLOCKS, CLOUD, DEEPSTONE, DIRT, GRASS, LEAVES, PORTAL, SAND, STONE, SUNSTONE, WOOD, WORLD,
+  BLOCK,
+  FLIP,
+  MIRROR_Y,
+  STORM_HIGH,
+  STORM_LOW,
+  SURFACE_Y,
+  TILE,
+  WORLD_H,
+  WORLD_W,
+  baseId,
 } from './config.js';
-import { createRandom, hash2 } from './random.js';
+import { hash2, mulberry32, noise2 } from './random.js';
 
-/** The main isle's shape, in tiles: a lens, about 80 wide and 7 deep at its middle. */
-const MAIN = { cx: 54, halfW: 40, cy: 23.2, halfH: 3.4 };
-/** The height the upper isle is mirrored about: main top ~19.8 -> its underside ~9.8. */
-const MIRROR = 14.8;
-/** The drift isle, east of the main isle, a short hop across a cloud. */
-const DRIFT = { cx: 107, halfW: 8.5, cy: 25.4, halfH: 2.2 };
+export class World {
+  constructor(seed = 7) {
+    this.seed = seed | 0;
+    this.w = WORLD_W;
+    this.h = WORLD_H;
+    this.tiles = new Uint8Array(WORLD_W * WORLD_H);
+    this.ore = [];
+    this.portal = null;
+    this.portalAt = null;
+    this.island = { left: 0, right: 0, center: 0 };
+    this.generate();
+  }
 
-export function createWorld(seed) {
-  const width = WORLD.width;
-  const height = WORLD.height;
-  const tiles = new Uint8Array(width * height);
-  const random = createRandom(seed);
+  index(x, y) {
+    return y * this.w + x;
+  }
 
-  const set = (x, y, b) => {
-    if (x < 0 || x >= width || y < 0 || y >= height) return;
-    tiles[y * width + x] = b;
-  };
-  const getRaw = (x, y) => (x < 0 || x >= width || y < 0 || y >= height ? AIR : tiles[y * width + x]);
+  inside(x, y) {
+    return x >= 0 && y >= 0 && x < this.w && y < this.h;
+  }
 
-  // --- the surface line: three slow waves plus a little jitter -----------------------------
-  const wave = (() => {
-    const p = [random() * 6.283, random() * 6.283, random() * 6.283];
-    const amp = 1.5 + random() * 0.6;
-    return (x) => Math.sin(x * 0.23 + p[0]) * amp + Math.sin(x * 0.1 + p[1]) * 1.05 + Math.sin(x * 0.61 + p[2]) * 0.3;
-  })();
+  get(x, y) {
+    if (!this.inside(x, y)) return BLOCK.AIR;
+    return this.tiles[this.index(x, y)];
+  }
 
-  const profile = (x, shape) => {
-    const t = (x - shape.cx) / shape.halfW;
-    if (Math.abs(t) >= 1) return null;
-    const e = Math.sqrt(1 - t * t);
-    const hump = shape.hills ? wave(x) * e : 0;
-    const top = Math.round(shape.cy - shape.halfH * e - hump);
-    const bottom = Math.round(shape.cy + shape.halfH * e * 1.05);
-    return { top, bottom, edge: e };
-  };
+  set(x, y, id) {
+    if (!this.inside(x, y)) return;
+    this.tiles[this.index(x, y)] = id;
+  }
 
-  const surface = new Map();
+  /** A cell blocks movement when it holds any block at all. */
+  isSolid(x, y) {
+    return this.get(x, y) !== BLOCK.AIR;
+  }
 
-  function carve(shape) {
-    const x0 = Math.max(0, Math.ceil(shape.cx - shape.halfW));
-    const x1 = Math.min(width - 1, Math.floor(shape.cx + shape.halfW));
-    for (let x = x0; x <= x1; x += 1) {
-      const c = profile(x, shape);
-      if (!c || c.bottom - c.top < 1) continue;
-      const thick = c.bottom - c.top;
-      for (let y = c.top; y <= c.bottom; y += 1) {
-        const d = y - c.top;
-        const fromBottom = c.bottom - y;
-        let kind = STONE;
-        if (d === 0) kind = GRASS;
-        else if (d <= 2) kind = DIRT;
-        else if (fromBottom === 0 && thick >= 4) kind = DEEPSTONE;
-        if (thick <= 2) kind = d === 0 ? GRASS : DIRT;
-        set(x, y, kind);
+  /** Ids in the storm bands are still solid-looking clouds; they are not, however,
+   *  part of the islands and cannot be mined, because the player never reaches
+   *  them alive. */
+  isStormRow(y) {
+    return y >= STORM_LOW || y < STORM_HIGH;
+  }
+
+  generate() {
+    this.tiles.fill(BLOCK.AIR);
+    this.ore = [];
+    this.portal = null;
+    this.portalAt = null;
+
+    const seed = this.seed;
+    const rng = mulberry32((seed * 2654435761) ^ 0x9e3779b9);
+    const half = 23 + Math.floor(rng() * 4);
+    const center = 50 + Math.round((rng() - 0.5) * 3);
+    this.island = { left: center - half, right: center + half, center, half };
+
+    const tops = new Array(this.w).fill(0);
+    const bottoms = new Array(this.w).fill(0);
+
+    // --- the lower isle: a lens of slate wearing a cap of turf and loam -------
+    for (let x = this.island.left; x <= this.island.right; x++) {
+      const u = (x - center) / half;
+      const edge = Math.sqrt(Math.max(0, 1 - u * u));
+      const skyline = (noise2(x * 0.17, seed + 11) - 0.5) * 5.4;
+      const top = Math.round(SURFACE_Y + skyline - (1 - edge) * 2.2);
+      const thickness = Math.max(3, Math.round(2 + edge * 11.5 + noise2(x * 0.31, seed + 41) * 1.6));
+      const bottom = Math.min(STORM_LOW - 3, top + thickness - 1);
+      tops[x] = top;
+      bottoms[x] = bottom;
+
+      for (let y = top; y <= bottom; y++) {
+        const depth = y - top;
+        const id = depth === 0 ? BLOCK.TURF : depth <= 2 ? BLOCK.SOIL : BLOCK.STONE;
+        this.set(x, y, id);
       }
-      surface.set(x, c);
-    }
-  }
 
-  carve({ ...MAIN, hills: true });
-  carve(DRIFT);
-
-  // --- a few deepstone veins, so the stone is not one flat colour ---------------------------
-  for (let i = 0; i < 34; i += 1) {
-    const x = Math.floor(MAIN.cx + (random() * 2 - 1) * 36);
-    const y = Math.floor(MAIN.cy + random() * 2.6);
-    if (getRaw(x, y) === STONE) set(x, y, DEEPSTONE);
-  }
-
-  // --- sand patches on the main isle's surface ---------------------------------------------
-  const sandPatches = [[22, 5], [78, 5], [44, 3]];
-  for (const [sx, len] of sandPatches) {
-    for (let x = sx; x < sx + len; x += 1) {
-      const c = surface.get(x);
-      if (!c) continue;
-      for (let d = 0; d < 3; d += 1) {
-        if (getRaw(x, c.top + d) !== AIR) set(x, c.top + d, SAND);
+      // Ragged stone beards under the hull, so the isle does not read as a bean.
+      if (rng() < 0.34 && bottom + 2 < STORM_LOW) {
+        const len = 1 + (rng() < 0.35 ? 1 : 0);
+        for (let k = 1; k <= len; k++) this.set(x, bottom + k, BLOCK.STONE);
       }
-    }
-  }
 
-  // --- mirror the main isle upward: the upside-down isle -----------------------------------
-  const mirrorY = (y) => Math.round(2 * MIRROR - y);
-  const upperSurface = new Map();
-  for (const [x, c] of surface) {
-    if (x < MAIN.cx - MAIN.halfW || x > MAIN.cx + MAIN.halfW) continue;
-    for (let y = c.top; y <= c.bottom; y += 1) {
-      const kind = getRaw(x, y);
-      if (kind !== AIR) set(x, mirrorY(y), kind);
-    }
-    upperSurface.set(x, { top: mirrorY(c.bottom), bottom: mirrorY(c.top) });
-  }
-  // The upper isle's own sand, laid on its underside: swap gravity and it starts to pour.
-  for (const [sx, len] of [[62, 6], [30, 4]]) {
-    for (let x = sx; x < sx + len; x += 1) {
-      const c = upperSurface.get(x);
-      if (!c) continue;
-      for (let d = 0; d < 2; d += 1) {
-        const y = c.bottom - d;
-        if (getRaw(x, y) !== AIR) set(x, y, SAND);
+      // Cloudstone tufts clinging to the underside near the edges.
+      if (edge < 0.34 && rng() < 0.4) {
+        this.set(x, bottom + 2, BLOCK.CLOUD);
+        if (rng() < 0.5) this.set(x + 1, bottom + 2, BLOCK.CLOUD);
       }
     }
-  }
 
-  // --- trees: rooted on the main isle, hanging from the upper isle's underside ---------------
-  function treeUpright(x, top) {
-    const h = 3 + Math.floor(random() * 2);
-    for (let i = 1; i <= h; i += 1) set(x, top - i, WOOD);
-    const cy = top - h;
-    for (const dx of [-2, -1, 0, 1, 2]) set(x + dx, cy, LEAVES);
-    for (const dx of [-1, 0, 1]) set(x + dx, cy - 1, LEAVES);
-    set(x - 2, cy - 1, LEAVES);
-    set(x + 2, cy - 1, LEAVES);
-  }
-
-  function treeHanging(x, bottom) {
-    const h = 1 + Math.floor(random() * 2);
-    for (let i = 1; i <= h; i += 1) set(x, bottom + i, WOOD);
-    const cy = bottom + h;
-    for (const dx of [-1, 0, 1]) set(x + dx, cy, LEAVES);
-    for (const dx of [-2, -1, 0, 1, 2]) set(x + dx, cy + 1, LEAVES);
-    set(x, cy + 2, LEAVES);
-  }
-
-  for (const x of [31, 42, 48, 56, 66, 74, 84]) {
-    const c = surface.get(x);
-    if (!c || getRaw(x, c.top) !== GRASS) continue;
-    treeUpright(x, c.top);
-  }
-  for (const x of [36, 58, 76, 90]) {
-    const c = upperSurface.get(x);
-    if (!c || getRaw(x, c.bottom) !== GRASS) continue;
-    treeHanging(x, c.bottom);
-  }
-
-  // --- cloud ledges: stepping stones, and places to mine cloud from ------------------------
-  const cloudSpots = [
-    { x: 95, y: 22, w: 3 },
-    { x: 15, y: 15, w: 3 },
-    { x: 86, y: 12, w: 4 },
-    { x: 22, y: 28, w: 3 },
-    { x: 6, y: 20, w: 3 },
-    { x: 66, y: 4, w: 4 },
-  ];
-  for (const spot of cloudSpots) {
-    for (let i = 0; i < spot.w; i += 1) {
-      if (getRaw(spot.x + i, spot.y) === AIR) set(spot.x + i, spot.y, CLOUD);
-      if (i > 0 && i < spot.w - 1 && random() > 0.45 && getRaw(spot.x + i, spot.y + 1) === AIR) {
-        set(spot.x + i, spot.y + 1, CLOUD);
-      }
-    }
-  }
-
-  // --- the sky portal sits on the main isle, unlit until every sunstone is found -----------
-  function clearArea(x, y, w, h) {
-    for (let i = 0; i < w; i += 1) {
-      for (let j = 0; j < h; j += 1) {
-        const kind = getRaw(x + i, y + j);
-        if (kind !== AIR && kind !== DIRT && kind !== GRASS && kind !== STONE) set(x + i, y + j, AIR);
-      }
-    }
-  }
-
-  const portalX = 60;
-  const portalTop = surface.get(portalX) ?? { top: 20 };
-  clearArea(portalX - 1, portalTop.top - 5, 3, 5);
-  const portal = { x: portalX, y: portalTop.top - 2, h: 2 };
-  set(portalX, portal.y, PORTAL);
-  set(portalX, portal.y + 1, PORTAL);
-
-  // --- sunstones: two on the main isle, one on the drift isle, three overhead ---------------
-  const sunstones = [];
-  function burySunstone(x, y) {
-    let spot = null;
-    for (let radius = 0; radius < 4 && !spot; radius += 1) {
-      for (let dx = -radius; dx <= radius && !spot; dx += 1) {
-        for (let dy = -radius; dy <= radius && !spot; dy += 1) {
-          const kind = getRaw(x + dx, y + dy);
-          if (kind === STONE || kind === DIRT || kind === DEEPSTONE) spot = { x: x + dx, y: y + dy };
+    // --- trees: a couple of wind-bent crowns on the lower isle ---------------
+    const treeSpots = [center - 12 - Math.floor(rng() * 3), center + 11 + Math.floor(rng() * 3)];
+    for (const tx of treeSpots) {
+      if (tx <= this.island.left + 2 || tx >= this.island.right - 2) continue;
+      const ground = tops[tx] - 1;
+      const trunk = 3 + Math.floor(rng() * 2);
+      for (let k = 1; k <= trunk; k++) this.set(tx, ground - k, BLOCK.WOOD);
+      const crownY = ground - trunk;
+      for (let dy = -2; dy <= 1; dy++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          const round = Math.abs(dx) + Math.abs(dy);
+          if (round > 3) continue;
+          if (round === 3 && hash2(tx + dx, crownY + dy, seed + 7) < 0.45) continue;
+          if (dx === 0 && dy <= 0) continue;
+          this.set(tx + dx, crownY + dy, BLOCK.LEAVES);
         }
       }
+      this.set(tx, crownY - 1, BLOCK.LEAVES);
     }
-    if (!spot) return;
-    set(spot.x, spot.y, SUNSTONE);
-    sunstones.push({ x: spot.x, y: spot.y, found: false });
+
+    // --- sunstone: three seams in the lower hull, mirrored into the upper -----
+    const third = Math.floor(half * 0.55);
+    const seamColumns = [center - third, center, center + third];
+    for (let i = 0; i < seamColumns.length; i++) {
+      const col = seamColumns[i] + Math.floor((rng() - 0.5) * 4);
+      const top = tops[col];
+      const bottom = bottoms[col];
+      const depth = Math.min(bottom - top - 1, 3 + Math.floor(rng() * 3));
+      const x = col;
+      const y = top + depth;
+      this.set(x, y, BLOCK.SUNSTONE);
+      this.ore.push({ x, y });
+      // a little vein of amber speckling the slate around it
+      if (depth + 1 <= bottom - top) this.set(x, y + 1, BLOCK.SUNSTONE);
+    }
+
+    // --- the mirrored isle: terrain reflected through MIRROR_Y ----------------
+    for (let x = this.island.left; x <= this.island.right; x++) {
+      const top = tops[x];
+      const bottom = bottoms[x];
+      for (let y = top; y <= bottom; y++) {
+        const id = this.get(x, y);
+        if (id === BLOCK.AIR) continue;
+        const my = MIRROR_Y - y;
+        if (my < STORM_HIGH + 2 || my >= STORM_LOW) continue;
+        this.set(x, my, baseId(id) + FLIP);
+      }
+    }
+    // Mirror of the cloud tufts is handled by the terrain copy above; add two
+    // loose crowns of cloud at the top so the upper isle looks inhabited by sky.
+    for (let i = 0; i < 4; i++) {
+      const cx = this.island.left + 4 + Math.floor(rng() * (this.island.right - this.island.left - 8));
+      const cy = STORM_HIGH + 2 + Math.floor(rng() * 3);
+      this.set(cx, cy, BLOCK.CLOUD + FLIP);
+      this.set(cx + 1, cy, BLOCK.CLOUD + FLIP);
+    }
+
+    // --- two far outcrops in the gap, for depth ------------------------------
+    this.buildOutcrop(13, 33, seed + 3);
+    this.buildOutcrop(87, 28, seed + 9);
+
+    // The lantern-lit landing column. Trees are kept away from it, and the
+    // portal opens above it later.
+    this.portalAt = { x: center, ground: tops[center] };
   }
 
-  const mainTop = (x) => (surface.get(x) ? surface.get(x).top : 20);
-  const upTop = (x) => (upperSurface.get(x) ? upperSurface.get(x).top : 4);
-  burySunstone(26, mainTop(26) + 1);
-  burySunstone(74, mainTop(74) + 3);
-  burySunstone(DRIFT.cx + 1, DRIFT.cy + 1);
-  burySunstone(32, upTop(32) + 1);
-  burySunstone(68, upTop(68) + 2);
-  burySunstone(88, upTop(88) + 1);
+  buildOutcrop(cx, cy, seed) {
+    const rng = mulberry32(seed);
+    for (let dx = -2; dx <= 2; dx++) {
+      const h = 1 + Math.floor(rng() * 2);
+      for (let dy = 0; dy < h; dy++) {
+        this.set(cx + dx, cy + dy, dy === 0 ? BLOCK.TURF : BLOCK.STONE);
+      }
+    }
+    this.set(cx - 1, cy - 1, BLOCK.LEAVES);
+  }
 
-  // --- spawn: standing on the main isle, a little west of the portal ----------------------
-  const spawnTop = mainTop(50);
-  clearArea(49, spawnTop - 4, 3, 4);
-  const spawn = { x: 50.1, y: spawnTop - 1.71 };
+  /** The turf row of a column on the lower isle (scanning under the gap). */
+  lowerSurface(x) {
+    for (let y = 36; y < STORM_LOW; y++) {
+      const id = this.get(x, y);
+      if (id !== BLOCK.AIR && !this.isStormRow(y)) return y;
+    }
+    return SURFACE_Y;
+  }
 
-  const world = {
-    seed,
-    width,
-    height,
-    tiles,
-    sunstones,
-    portal,
-    spawn,
+  /** The lowest solid row of the upper isle in a column, or -1. */
+  upperUnderside(x) {
+    for (let y = 34; y >= STORM_HIGH; y--) {
+      const id = this.get(x, y);
+      if (id !== BLOCK.AIR) return y;
+    }
+    return -1;
+  }
 
-    get(x, y) {
-      return getRaw(x, y);
-    },
-    set(x, y, b) {
-      set(x, y, b);
-    },
-    isSolid(x, y) {
-      return BLOCKS[getRaw(x, y)].solid;
-    },
-    inside(x, y) {
-      return x >= 0 && x < width && y >= 0 && y < height;
-    },
-    /** Break the block at a tile and return its kind (AIR when there was nothing to break). */
-    mine(x, y) {
-      const kind = getRaw(x, y);
-      if (!BLOCKS[kind].solid || kind === PORTAL) return AIR;
-      set(x, y, AIR);
-      return kind;
-    },
-    /** Put a block down; returns true when it went in. */
-    place(x, y, kind) {
-      if (!world.inside(x, y)) return false;
-      if (getRaw(x, y) !== AIR) return false;
-      set(x, y, kind);
-      return true;
-    },
-    /** Move loose sand one cell in the direction gravity points; call it on a slow tick. */
-    settle(dir, blocked) {
-      let moved = 0;
-      if (dir > 0) {
-        for (let y = height - 2; y >= 0; y -= 1) {
-          for (let x = 0; x < width; x += 1) {
-            if (getRaw(x, y) !== SAND) continue;
-            if (BLOCKS[getRaw(x, y + 1)].solid) continue;
-            if (blocked && blocked(x, y + 1)) continue;
-            set(x, y, AIR);
-            set(x, y + 1, SAND);
-            moved += 1;
+  /** A safe standing spot for the player (width w, height h) at pixel x. */
+  findSpawn(px, gravity, w, h) {
+    const startCol = Math.max(this.island.left + 1, Math.min(this.island.right - 1, Math.floor(px / TILE)));
+    for (let span = 0; span <= 8; span++) {
+      for (const dir of span === 0 ? [0] : [-1, 1]) {
+        const col = startCol + dir * span;
+        if (col < this.island.left + 1 || col > this.island.right - 1) continue;
+        if (gravity > 0) {
+          const row = this.lowerSurface(col);
+          if (row < STORM_LOW && this.get(col, row) !== BLOCK.AIR) {
+            return { x: col * TILE + TILE / 2 - w / 2, y: row * TILE - h, col, row };
           }
-        }
-      } else {
-        for (let y = 1; y < height; y += 1) {
-          for (let x = 0; x < width; x += 1) {
-            if (getRaw(x, y) !== SAND) continue;
-            if (BLOCKS[getRaw(x, y - 1)].solid) continue;
-            if (blocked && blocked(x, y - 1)) continue;
-            set(x, y, AIR);
-            set(x, y - 1, SAND);
-            moved += 1;
+        } else {
+          const row = this.upperUnderside(col);
+          if (row >= 0) {
+            return { x: col * TILE + TILE / 2 - w / 2, y: (row + 1) * TILE, col, row };
           }
         }
       }
-      return moved;
-    },
-    /** Is a sunstone tile still unclaimed? */
-    sunstoneAt(x, y) {
-      return sunstones.find((s) => !s.found && s.x === x && s.y === y) ?? null;
-    },
-    /** A stable fleck value for a tile, for the renderer. */
-    fleck(x, y, salt) {
-      return hash2(x, y, salt);
-    },
-  };
+    }
+    return { x: px, y: (gravity > 0 ? SURFACE_Y : 30) * TILE, col: startCol, row: SURFACE_Y };
+  }
 
-  return world;
+  /** Clears a doorway over the landing column and marks the sky portal. */
+  openPortal() {
+    if (this.portal) return this.portal;
+    const cx = this.portalAt.x;
+    const ground = this.lowerSurface(cx);
+    const top = Math.max(STORM_HIGH + 6, ground - 5);
+    for (let y = top; y < ground; y++) {
+      for (let x = cx - 2; x <= cx + 2; x++) {
+        if (this.get(x, y) !== BLOCK.AIR) this.set(x, y, BLOCK.AIR);
+      }
+    }
+    this.portal = { x: cx - 1, y: top, w: 3, h: 4, cx, cy: top + 2 };
+    return this.portal;
+  }
+
+  /** Removes one sunstone tile and returns whether one was there. */
+  takeOre(x, y) {
+    if (baseId(this.get(x, y)) !== BLOCK.SUNSTONE) return false;
+    this.set(x, y, BLOCK.AIR);
+    this.ore = this.ore.filter((o) => !(o.x === x && o.y === y));
+    return true;
+  }
+
+  countOre() {
+    let n = 0;
+    for (let i = 0; i < this.tiles.length; i++) if (baseId(this.tiles[i]) === BLOCK.SUNSTONE) n++;
+    return n;
+  }
+
+  /** True when a stone tile touches sunstone: the renderer draws faint amber
+   *  flecks there so buried treasure can be read before it is dug out. */
+  touchesOre(x, y) {
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        if (baseId(this.get(x + dx, y + dy)) === BLOCK.SUNSTONE) return true;
+      }
+    }
+    return false;
+  }
 }

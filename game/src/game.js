@@ -1,326 +1,517 @@
-// The run: world + miner + inventory + lives, the mining and placing rules, the gravity flip, the
-// sunstone and portal logic, particles and the camera. `step` advances one fixed tick of play.
+// The referee: owns the state machine (title / play / paused / won / lost), the
+// clock, the camera, mining and building, the gravity flip, the portal, lives,
+// and the little particle system. One update + one draw per animation frame.
 
 import {
-  AIR, BLOCKS, FLIP_TIME, HOTBAR, LIVES, PORTAL, REACH, STORM_TOP, SUNSTONE, TILE, VIEW, WORLD,
+  BLOCK,
+  BLOCKS,
+  GAME_ZOOM,
+  HOTBAR,
+  PALETTE,
+  STORM_HIGH,
+  STORM_LOW,
+  SUNSTONES_NEEDED,
+  TILE,
+  TITLE_ZOOM,
+  WORLD_H,
+  WORLD_W,
+  baseId,
 } from './config.js';
-import { createPlayer, playerCenter, respawn, stepPlayer } from './player.js';
-import { createWorld } from './world.js';
+import { Audio } from './audio.js';
+import { Input } from './input.js';
+import { Player } from './player.js';
+import { Renderer } from './render.js';
+import { World } from './world.js';
+import { approach, clamp } from './random.js';
 
-export const MODE_TITLE = 'title';
-export const MODE_PLAY = 'play';
-export const MODE_PAUSED = 'paused';
-export const MODE_WON = 'won';
-export const MODE_LOST = 'lost';
+export class Game {
+  constructor(canvas, options = {}) {
+    this.canvas = canvas;
+    this.seed = options.seed ?? 7;
+    this.renderer = new Renderer(canvas);
+    this.audio = new Audio();
+    this.world = new World(this.seed);
+    this.player = new Player(this.world);
+    this.input = new Input(canvas, this);
 
-const HALF_W = VIEW.width / 2 / TILE;
-const HALF_H = VIEW.height / 2 / TILE;
+    this.state = 'title';
+    this.sunstones = 0;
+    this.time = 0;
+    this.clock = 0;
+    this.flipAnim = 0;
+    this.flipTarget = 0;
+    this.selected = 0;
+    this.particles = [];
+    this.toast = null;
+    this.flash = 0;
+    this.shake = 0;
+    this.hover = null;
+    this.mineTimer = 0;
+    this.placeTimer = 0;
+    this.shotMode = false;
+    this.lastFrame = 0;
+    this.portalGlow = 0;
+    this.winTime = 0;
 
-export function createGame(seed, audio) {
-  const game = {
-    seed,
-    audio,
-    world: null,
-    player: null,
-    mode: MODE_TITLE,
-    hotbar: HOTBAR,
-    run: null,
-    gravity: 1,
-    flipAnim: 0,
-    flipTarget: 0,
-    flipFlash: 0,
-    camera: { x: 0, y: 0 },
-    shake: 0,
-    shakeX: 0,
-    shakeY: 0,
-    particles: [],
-    mining: { tx: -1, ty: -1, progress: 0 },
-    target: null,
-    pointer: null,
-    settleTimer: 0,
-    walkSound: 0,
-  };
-
-  game.reset = function reset() {
-    game.world = createWorld(game.seed);
-    game.player = createPlayer(game.world);
-    game.run = {
-      time: 0,
-      mined: 0,
-      gems: 0,
-      lives: LIVES,
-      slot: 0,
-      inventory: Object.fromEntries(HOTBAR.map((k) => [k, 0])),
-      portalOpen: false,
-      message: '',
-      messageTime: 0,
-    };
-    game.gravity = 1;
-    game.flipAnim = 0;
-    game.flipTarget = 0;
-    game.flipFlash = 0;
-    game.particles.length = 0;
-    game.mining.tx = -1;
-    game.mining.progress = 0;
-    game.mode = MODE_TITLE;
-    game.camera.x = game.player.x + game.player.w / 2;
-    game.camera.y = game.player.y + game.player.h / 2;
-    clampCamera();
-    game.pointer = { x: game.player.x + 1.5, y: game.player.y + 1 };
-  };
-
-  function clampCamera() {
-    game.camera.x = Math.min(WORLD.width - HALF_W, Math.max(HALF_W, game.camera.x));
-    // Above the world's middle the sky is open, so the camera may drift up to the islands
-    // themselves when gravity is flipped.
-    game.camera.y = Math.min(WORLD.height - HALF_H, Math.max(7, game.camera.y));
+    this.cam = { x: this.player.cx, y: this.player.cy };
+    this.camGoal = { x: this.cam.x, y: this.cam.y };
+    this.frameTitleCamera();
+    this.loop = this.loop.bind(this);
+    this.lastFrame = performance.now();
+    requestAnimationFrame(this.loop);
   }
 
-  game.snapCamera = function snapCamera() {
-    game.camera.x = game.player.x + game.player.w / 2;
-    game.camera.y = game.player.y + game.player.h / 2;
-    clampCamera();
-  };
+  /* ------------------------------------------------------------------ loop */
 
-  function say(text, seconds = 2.2) {
-    game.run.message = text;
-    game.run.messageTime = seconds;
+  loop(ts) {
+    const dt = Math.min(0.05, Math.max(0.0001, (ts - this.lastFrame) / 1000));
+    this.lastFrame = ts;
+    this.update(dt);
+    this.renderer.draw(this);
+    requestAnimationFrame(this.loop);
   }
 
-  function spawnParticles(tx, ty, color, count, speed = 3.4) {
-    for (let i = 0; i < count; i += 1) {
-      const a = Math.random() * Math.PI * 2;
-      const v = speed * (0.3 + Math.random() * 0.9);
-      const life = 0.35 + Math.random() * 0.55;
-      game.particles.push({
-        x: tx + 0.2 + Math.random() * 0.6,
-        y: ty + 0.2 + Math.random() * 0.6,
-        vx: Math.cos(a) * v,
-        vy: Math.sin(a) * v,
-        life,
-        maxLife: life,
-        size: 3 + Math.random() * 4,
-        color,
+  update(dt) {
+    this.clock += dt;
+    this.flash = Math.max(0, this.flash - dt * 2.6);
+    this.shake = Math.max(0, this.shake - dt * 2.8);
+    if (this.toast) {
+      this.toast.time -= dt;
+      if (this.toast.time <= 0) this.toast = null;
+    }
+    this.flipAnim = approach(this.flipAnim, this.flipTarget, dt * 2.8);
+    this.updateParticles(dt);
+
+    if (this.state === 'play' && !this.shotMode) {
+      this.time += dt;
+      this.updatePlay(dt);
+      this.updateCamera(dt);
+    } else if (this.state === 'play' && this.shotMode) {
+      // A staged screenshot keeps its pose; only sparkles keep breathing.
+      this.updateHover();
+      this.ambientParticles(dt);
+    } else if (this.state === 'title') {
+      this.camTitleDrift(dt);
+    }
+  }
+
+  updatePlay(dt) {
+    const wasGrounded = this.player.onGround;
+    const axis = this.input.axis();
+    this.player.update(dt, this.world, axis, this.input.consumeJump());
+    if (this.player.events.jumped) this.audio.jump();
+    if (!wasGrounded && this.player.onGround) this.dust(this.player.cx, this.player.y + (this.player.gravity > 0 ? this.player.h : 0), 4);
+
+    this.updateHover();
+    this.mineTimer -= dt;
+    this.placeTimer -= dt;
+    const m = this.input.mouse;
+    const clicks = this.input.consumeClicks();
+    if (m.inside && this.hover) {
+      if (clicks.left || (m.left && this.mineTimer <= 0)) {
+        this.mineTile(this.hover.x, this.hover.y);
+        this.mineTimer = 0.15;
+      }
+      if (clicks.right || (m.right && this.placeTimer <= 0)) {
+        this.placeTile(this.hover.x, this.hover.y);
+        this.placeTimer = 0.2;
+      }
+    }
+
+    this.ambientParticles(dt);
+    this.checkLives();
+    this.checkPortal();
+  }
+
+  updateHover() {
+    const m = this.input.mouse;
+    if (!m.inside) {
+      this.hover = null;
+      return;
+    }
+    const p = this.screenToWorld(m.x, m.y);
+    this.hover = { x: Math.floor(p.x / TILE), y: Math.floor(p.y / TILE) };
+  }
+
+  updateCamera(dt) {
+    const r = this.renderer;
+    const targetX = this.player.cx + clamp(this.player.vx * 0.1, -18, 18);
+    const targetY = this.player.cy + this.player.gravity * 34;
+    this.camGoal.x = this.clampCameraX(targetX, r.w);
+    this.camGoal.y = this.clampCameraY(targetY, r.h);
+    const k = 1 - Math.exp(-8 * dt);
+    this.cam.x += (this.camGoal.x - this.cam.x) * k;
+    this.cam.y += (this.camGoal.y - this.cam.y) * k;
+  }
+
+  get zoom() {
+    return this.state === 'title' ? TITLE_ZOOM : GAME_ZOOM;
+  }
+
+  clampCameraX(x, viewW) {
+    const worldW = WORLD_W * TILE;
+    const half = viewW / 2 / this.zoom;
+    if (worldW <= half * 2) return worldW / 2;
+    return clamp(x, half, worldW - half);
+  }
+
+  clampCameraY(y, viewH) {
+    const worldH = WORLD_H * TILE;
+    const half = viewH / 2 / this.zoom;
+    if (worldH <= half * 2) return worldH / 2;
+    return clamp(y, half, worldH - half);
+  }
+
+  snapCamera() {
+    this.camGoal.x = this.clampCameraX(this.player.cx, this.renderer.w);
+    this.camGoal.y = this.clampCameraY(this.player.cy + this.player.gravity * 34, this.renderer.h);
+    this.cam.x = this.camGoal.x;
+    this.cam.y = this.camGoal.y;
+  }
+
+  frameTitleCamera() {
+    this.cam.x = this.world.island.center * TILE;
+    this.cam.y = 32.5 * TILE;
+  }
+
+  camTitleDrift(dt) {
+    if (this.shotMode) return;
+    // a slow breath so the title sky is never quite still
+    const base = this.world.island.center * TILE;
+    this.cam.x = base + Math.sin(this.clock * 0.18) * 14;
+    this.cam.y = 32.5 * TILE + Math.sin(this.clock * 0.13) * 4;
+  }
+
+  screenToWorld(sx, sy) {
+    const cos = Math.cos(Math.PI * this.flipAnim);
+    const scaleY = Math.abs(cos) < 0.045 ? (cos < 0 ? -0.045 : 0.045) : cos;
+    const zoom = this.zoom;
+    const dx = (sx - this.renderer.w / 2) / zoom;
+    const dy = (sy - this.renderer.h / 2) / (zoom * scaleY);
+    return { x: this.cam.x + dx, y: this.cam.y + dy };
+  }
+
+  /* -------------------------------------------------------------- controls */
+
+  onKey(code) {
+    if (code === 'Enter') {
+      if (this.state === 'title') this.startRun();
+      else if (this.state === 'won' || this.state === 'lost') this.restart();
+      return;
+    }
+    if (code === 'KeyG') {
+      if (this.state === 'play') this.flipGravity();
+      return;
+    }
+    if (code === 'KeyP' || code === 'Escape') {
+      if (this.state === 'play') {
+        this.state = 'paused';
+      } else if (this.state === 'paused') {
+        this.state = 'play';
+      }
+      return;
+    }
+    if (code === 'KeyR') {
+      if (this.state === 'title') this.startRun();
+      else this.restart();
+      return;
+    }
+    if (code.startsWith('Digit')) {
+      const n = Number(code.slice(5));
+      if (n >= 1 && n <= HOTBAR.length) this.selected = n - 1;
+    }
+  }
+
+  onPointerDown(button) {
+    if (this.state === 'title') {
+      this.startRun();
+    } else if ((this.state === 'won' || this.state === 'lost') && button === 0) {
+      this.restart();
+    }
+  }
+
+  startRun() {
+    this.audio.unlock();
+    this.state = 'play';
+    this.time = 0;
+    this.sunstones = 0;
+    this.particles.length = 0;
+    this.flipAnim = 0;
+    this.flipTarget = 0;
+    this.toast = { text: 'MINE SIX SUNSTONES — PRESS G TO FLIP GRAVITY', time: 3.6 };
+    this.input.clear();
+    this.snapCamera();
+    this.audio.collect(0);
+  }
+
+  restart() {
+    this.world = new World(this.seed);
+    this.player = new Player(this.world);
+    this.state = 'play';
+    this.sunstones = 0;
+    this.time = 0;
+    this.particles.length = 0;
+    this.flipAnim = 0;
+    this.flipTarget = 0;
+    this.selected = 0;
+    this.toast = { text: 'THE ISLES ARE NEW AGAIN — SIX SUNSTONES AWAIT', time: 3.2 };
+    this.input.clear();
+    this.snapCamera();
+    this.audio.unlock();
+  }
+
+  flipGravity() {
+    this.player.flip();
+    this.flipTarget = this.player.gravity < 0 ? 1 : 0;
+    this.audio.flip();
+    this.shake = 0.4;
+    this.flash = 0.18;
+    this.toast = { text: this.player.gravity < 0 ? 'GRAVITY FLIPPED — THE SKY IS FLOOR' : 'GRAVITY FLIPPED — THE ISLES ARE FLOOR', time: 2.1 };
+    const px = this.player.cx;
+    const py = this.player.cy;
+    for (let i = 0; i < 22; i++) {
+      const a = (i / 22) * Math.PI * 2;
+      this.particles.push({
+        x: px + Math.cos(a) * 8,
+        y: py + Math.sin(a) * 8,
+        vx: Math.cos(a) * 90,
+        vy: Math.sin(a) * 90,
+        life: 0.6,
+        max: 0.6,
+        size: 2,
+        color: i % 2 ? PALETTE.portal : PALETTE.sun,
+        gravity: 0,
+        glow: true,
       });
     }
   }
 
-  /** Break one tile, with all the bookkeeping: inventory, sunstones, portal, sound, particles. */
-  game.breakTile = function breakTile(tx, ty) {
-    const kind = game.world.mine(tx, ty);
-    if (!kind) return false;
-    game.run.mined += 1;
-    if (kind === SUNSTONE) {
-      const gem = game.world.sunstoneAt(tx, ty);
-      if (gem) {
-        gem.found = true;
-        game.run.gems += 1;
-        spawnParticles(tx, ty, '#ffd75e', 14, 4.4);
-        if (game.audio) game.audio.gem();
-        if (game.run.gems >= game.world.sunstones.length && !game.run.portalOpen) {
-          game.run.portalOpen = true;
-          say('The sky portal is open!', 3.4);
-          if (game.audio) game.audio.open();
-        } else {
-          say(`Sunstone ${game.run.gems} of ${game.world.sunstones.length}`);
-        }
+  /* --------------------------------------------------------- mine and build */
+
+  mineTile(tx, ty) {
+    if (!this.world.inside(tx, ty)) return;
+    const id = this.world.get(tx, ty);
+    if (id === BLOCK.AIR) return;
+    const cx = (tx + 0.5) * TILE;
+    const cy = (ty + 0.5) * TILE;
+    if (!this.player.withinReach(cx, cy)) return;
+
+    const kind = baseId(id);
+    const def = BLOCKS[kind];
+    const color = this.blockColor(kind);
+    this.burst(cx, cy, color, kind === BLOCK.SUNSTONE ? 16 : 9, kind === BLOCK.SUNSTONE ? 140 : 80);
+
+    if (kind === BLOCK.SUNSTONE) {
+      this.world.takeOre(tx, ty);
+      this.sunstones += 1;
+      this.audio.collect(Math.min(this.sunstones - 1, 6));
+      this.flash = 0.22;
+      this.shake = 0.2;
+      for (let i = 0; i < 10; i++) {
+        this.particles.push({
+          x: cx + (Math.random() - 0.5) * 8,
+          y: cy + (Math.random() - 0.5) * 8,
+          vx: (Math.random() - 0.5) * 60,
+          vy: -30 - Math.random() * 50,
+          life: 0.9 + Math.random() * 0.5,
+          max: 1.4,
+          size: 2,
+          color: PALETTE.sunCore,
+          gravity: this.player.gravity * 30,
+          glow: true,
+        });
       }
-    } else {
-      const drop = BLOCKS[kind].drop;
-      if (drop) game.run.inventory[drop] = (game.run.inventory[drop] ?? 0) + 1;
-      spawnParticles(tx, ty, BLOCKS[kind].base, 8);
-      if (game.audio) game.audio.mine(BLOCKS[kind].mine / 0.9);
-    }
-    game.player.pick = 1;
-    return true;
-  };
-
-  function overlapsPlayer(tx, ty) {
-    const p = game.player;
-    return tx + 1 > p.x + 0.06 && tx < p.x + p.w - 0.06 && ty + 1 > p.y + 0.06 && ty < p.y + p.h - 0.06;
-  }
-
-  /** Place the selected block at a tile, if the pack has one and nothing is in the way. */
-  game.placeBlock = function placeBlock(tx, ty) {
-    const kind = game.hotbar[game.run.slot];
-    if (!kind) return false;
-    const owned = game.run.inventory[kind] ?? 0;
-    if (owned <= 0) return false;
-    if (game.world.get(tx, ty) !== AIR) return false;
-    if (!game.world.inside(tx, ty)) return false;
-    if (overlapsPlayer(tx, ty)) return false;
-    if (!game.world.place(tx, ty, kind)) return false;
-    game.run.inventory[kind] = owned - 1;
-    spawnParticles(tx, ty, BLOCKS[kind].base, 4, 1.6);
-    if (game.audio) game.audio.place();
-    return true;
-  };
-
-  game.flipGravity = function flipGravity() {
-    game.gravity *= -1;
-    game.flipTarget = game.gravity < 0 ? 1 : 0;
-    game.player.vy += 3.4 * game.gravity;
-    game.player.coyote = 0;
-    game.flipFlash = 1;
-    game.shake = 9;
-    if (game.audio) game.audio.flip();
-    spawnParticles(game.player.x + game.player.w / 2, game.player.y + game.player.h / 2, '#dff1ff', 16, 5);
-    say(game.gravity < 0 ? 'Gravity flipped - fall up!' : 'Gravity restored', 1.6);
-  };
-
-  function hurt() {
-    game.run.lives -= 1;
-    game.shake = 16;
-    game.flipFlash = 0.6;
-    if (game.audio) game.audio.hurt();
-    if (game.run.lives <= 0) {
-      game.mode = MODE_LOST;
+      if (this.sunstones >= SUNSTONES_NEEDED) {
+        this.world.openPortal();
+        this.audio.portal();
+        this.flash = 0.5;
+        this.toast = { text: 'THE SKY PORTAL OPENS — STEP INTO IT', time: 4.2 };
+      } else {
+        this.toast = { text: `SUNSTONE ${this.sunstones} / ${SUNSTONES_NEEDED}`, time: 1.6 };
+      }
       return;
     }
-    respawn(game.player);
-    game.gravity = 1;
-    game.flipAnim = 0;
-    game.flipTarget = 0;
-    game.mode = MODE_PLAY;
-    game.snapCamera();
-    say('Lost a life - back on the isle', 2.2);
+
+    this.world.set(tx, ty, BLOCK.AIR);
+    this.audio.mine(def?.mineSound ?? 'stone');
+    this.shake = Math.max(this.shake, 0.08);
   }
 
-  function updateTarget() {
-    const p = game.pointer;
-    if (!p) {
-      game.target = null;
-      return;
-    }
-    const tx = Math.floor(p.x);
-    const ty = Math.floor(p.y);
-    const c = playerCenter(game.player);
-    const dist = Math.hypot(tx + 0.5 - c.x, ty + 0.5 - c.y);
-    const kind = game.world.get(tx, ty);
-    const inReach = dist <= REACH;
-    game.target = {
-      x: tx,
-      y: ty,
-      kind,
-      inReach,
-      breakable: BLOCKS[kind].solid && kind !== PORTAL,
-      placeable: kind === AIR && inReach,
-    };
+  placeTile(tx, ty) {
+    if (!this.world.inside(tx, ty)) return;
+    if (this.world.isSolid(tx, ty)) return;
+    const id = HOTBAR[this.selected];
+    const cx = (tx + 0.5) * TILE;
+    const cy = (ty + 0.5) * TILE;
+    if (!this.player.withinReach(cx, cy)) return;
+    const portal = this.world.portal;
+    if (portal && tx >= portal.x && tx < portal.x + portal.w && ty >= portal.y && ty < portal.y + portal.h) return;
+    const box = { x: tx * TILE, y: ty * TILE, w: TILE, h: TILE };
+    if (this.player.overlapsRect(box)) return;
+    const neighbours =
+      this.world.isSolid(tx - 1, ty) ||
+      this.world.isSolid(tx + 1, ty) ||
+      this.world.isSolid(tx, ty - 1) ||
+      this.world.isSolid(tx, ty + 1);
+    if (!neighbours) return;
+
+    this.world.set(tx, ty, id);
+    this.audio.place();
+    this.burst(cx, cy, this.blockColor(id), 5, 50);
   }
 
-  game.updateTarget = updateTarget;
-
-  /**
-   * One tick of play. `controls`: { move: -1|0|1, jump: bool, dig: bool (held), place: bool (edge),
-   * slot: number (-1 for none), pointer: {x,y} in tiles or null }.
-   */
-  game.step = function step(dt, controls) {
-    if (game.mode !== MODE_PLAY) return;
-    const { run, player } = game;
-
-    if (controls.slot >= 0 && controls.slot < game.hotbar.length) run.slot = controls.slot;
-    if (controls.pointer) game.pointer = controls.pointer;
-    updateTarget();
-
-    // Flip animation and the flash it leaves behind.
-    const target = game.flipTarget;
-    if (game.flipAnim !== target) {
-      const dir = Math.sign(target - game.flipAnim);
-      game.flipAnim += dir * (dt / FLIP_TIME);
-      if ((dir > 0 && game.flipAnim > target) || (dir < 0 && game.flipAnim < target)) game.flipAnim = target;
+  blockColor(kind) {
+    switch (kind) {
+      case BLOCK.TURF:
+        return PALETTE.turf;
+      case BLOCK.SOIL:
+        return PALETTE.soil;
+      case BLOCK.WOOD:
+        return PALETTE.wood;
+      case BLOCK.LEAVES:
+        return PALETTE.leaves;
+      case BLOCK.CLOUD:
+        return PALETTE.cloud;
+      case BLOCK.SUNSTONE:
+        return PALETTE.sun;
+      default:
+        return PALETTE.stone;
     }
-    game.flipFlash = Math.max(0, game.flipFlash - dt * 2.4);
-    game.shake = Math.max(0, game.shake - dt * 40);
-    game.shakeX = (Math.random() * 2 - 1) * game.shake;
-    game.shakeY = (Math.random() * 2 - 1) * game.shake;
+  }
 
-    stepPlayer(player, game.world, dt, { move: controls.move, jump: controls.jump }, game.gravity);
+  /* ------------------------------------------------------------- particles */
 
-    // Mining: hold the button on one tile until it gives.
-    const m = game.mining;
-    if (controls.dig && game.target && game.target.inReach && game.target.breakable) {
-      if (m.tx !== game.target.x || m.ty !== game.target.y) {
-        m.tx = game.target.x;
-        m.ty = game.target.y;
-        m.progress = 0;
-      }
-      const hardness = BLOCKS[game.target.kind].mine || 0.4;
-      m.progress += dt / hardness;
-      player.pick = (run.time * 4) % 1;
-      if (m.progress >= 1) {
-        const broke = game.breakTile(m.tx, m.ty);
-        m.progress = 0;
-        if (!broke) m.tx = -1;
-      }
-    } else {
-      m.progress = 0;
-      m.tx = -1;
-      m.ty = -1;
+  burst(x, y, color, count, speed) {
+    for (let i = 0; i < count; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const v = speed * (0.35 + Math.random() * 0.9);
+      this.particles.push({
+        x: x + (Math.random() - 0.5) * 6,
+        y: y + (Math.random() - 0.5) * 6,
+        vx: Math.cos(a) * v,
+        vy: Math.sin(a) * v - 20,
+        life: 0.35 + Math.random() * 0.45,
+        max: 0.8,
+        size: Math.random() > 0.6 ? 3 : 2,
+        color,
+        gravity: this.player.gravity * 260,
+        glow: false,
+      });
     }
+  }
 
-    // Placing on the right click, one block per click.
-    if (controls.place && game.target) {
-      if (game.target.placeable) game.placeBlock(game.target.x, game.target.y);
-      else if (game.target.inReach && (run.inventory[game.hotbar[run.slot]] ?? 0) <= 0) say('No blocks in that slot - mine some', 1.4);
+  dust(x, y, count) {
+    for (let i = 0; i < count; i++) {
+      this.particles.push({
+        x: x + (Math.random() - 0.5) * 10,
+        y,
+        vx: (Math.random() - 0.5) * 34,
+        vy: -Math.random() * 20,
+        life: 0.3 + Math.random() * 0.25,
+        max: 0.55,
+        size: 2,
+        color: 'rgba(220, 210, 240, 0.85)',
+        gravity: 0,
+        glow: false,
+      });
     }
+  }
 
-    // Sand settles in whichever direction gravity points.
-    game.settleTimer += dt;
-    while (game.settleTimer >= 0.11) {
-      game.settleTimer -= 0.11;
-      game.world.settle(game.gravity, (x, y) => overlapsPlayer(x, y));
-    }
-
-    // Particles.
-    for (let i = game.particles.length - 1; i >= 0; i -= 1) {
-      const p = game.particles[i];
+  updateParticles(dt) {
+    for (let i = this.particles.length - 1; i >= 0; i--) {
+      const p = this.particles[i];
       p.life -= dt;
       if (p.life <= 0) {
-        game.particles.splice(i, 1);
+        this.particles.splice(i, 1);
         continue;
       }
-      p.vy += 16 * game.gravity * dt;
-      p.vx *= 1 - 1.4 * dt;
+      p.vy += p.gravity * dt;
       p.x += p.vx * dt;
       p.y += p.vy * dt;
+      p.vx *= 1 - 1.2 * dt;
     }
+  }
 
-    // Footfall sound.
-    if (player.onGround && Math.abs(player.vx) > 0.5 && game.audio) {
-      game.walkSound += dt * Math.abs(player.vx) * 1.1;
-      if (game.walkSound > 0.42) {
-        game.walkSound = 0;
-        game.audio.step();
+  ambientParticles(dt) {
+    this.portalGlow += dt;
+    const portal = this.world.portal;
+    if (portal && this.portalGlow > 0.09) {
+      this.portalGlow = 0;
+      this.particles.push({
+        x: (portal.x + Math.random() * portal.w) * TILE,
+        y: (portal.y + portal.h) * TILE,
+        vx: (Math.random() - 0.5) * 14,
+        vy: -30 - Math.random() * 30,
+        life: 1.4,
+        max: 1.4,
+        size: Math.random() > 0.5 ? 2 : 1,
+        color: Math.random() > 0.5 ? PALETTE.portal : PALETTE.portalRune,
+        gravity: 0,
+        glow: true,
+      });
+    }
+  }
+
+  /* --------------------------------------------------------- lives + portal */
+
+  checkLives() {
+    const p = this.player;
+    const fellBelow = p.gravity > 0 && p.y > STORM_LOW * TILE + 6;
+    const fellAbove = p.gravity < 0 && p.y + p.h < STORM_HIGH * TILE - 6;
+    const offside = p.x < -48 || p.x > WORLD_W * TILE + 48;
+    if (fellBelow || fellAbove || offside) this.loseLife();
+  }
+
+  loseLife() {
+    const p = this.player;
+    if (p.invuln > 0 || this.state !== 'play') return;
+    p.lives -= 1;
+    this.audio.hurt();
+    this.flash = 0.7;
+    this.shake = 1;
+    this.burst(clamp(p.cx, 0, WORLD_W * TILE), clamp(p.cy, 0, WORLD_H * TILE), PALETTE.stormLight, 18, 140);
+    if (p.lives <= 0) {
+      this.state = 'lost';
+      this.input.clear();
+      this.audio.lose();
+      return;
+    }
+    p.respawn(this.world, p.gravity, p.cx);
+    this.snapCamera();
+    this.toast = { text: 'THE STORM SPAT YOU BACK — MIND THE EDGE', time: 2.8 };
+  }
+
+  checkPortal() {
+    const portal = this.world.portal;
+    if (!portal) return;
+    const box = { x: portal.x * TILE, y: portal.y * TILE, w: portal.w * TILE, h: portal.h * TILE };
+    if (this.player.overlapsRect(box)) this.win();
+  }
+
+  win() {
+    if (this.state !== 'play') return;
+    this.state = 'won';
+    this.winTime = this.time;
+    this.audio.win();
+    this.flash = 0.8;
+    this.input.clear();
+    const portal = this.world.portal;
+    if (portal) {
+      for (let i = 0; i < 40; i++) {
+        const a = Math.random() * Math.PI * 2;
+        this.particles.push({
+          x: (portal.x + portal.w / 2) * TILE + Math.cos(a) * 26,
+          y: (portal.y + portal.h / 2) * TILE + Math.sin(a) * 26,
+          vx: Math.cos(a) * 110,
+          vy: Math.sin(a) * 110,
+          life: 1.2 + Math.random(),
+          max: 2.2,
+          size: 2,
+          color: i % 3 === 0 ? PALETTE.sun : PALETTE.portal,
+          gravity: 0,
+          glow: true,
+        });
       }
     }
-
-    // Camera follows, a little softly.
-    const k = 1 - Math.exp(-9 * dt);
-    game.camera.x += (player.x + player.w / 2 - game.camera.x) * k;
-    game.camera.y += (player.y + player.h / 2 - game.camera.y) * k;
-    clampCamera();
-
-    // Losing: the storm clouds below (or the sky's edge once flipped).
-    if (game.gravity > 0 && player.y + player.h > STORM_TOP + 0.1) hurt();
-    else if (game.gravity < 0 && player.y + player.h < -0.2) hurt();
-
-    // Winning: step into the open portal.
-    if (game.mode === MODE_PLAY && run.portalOpen) {
-      const portal = game.world.portal;
-      const overlap = player.x + player.w > portal.x + 0.1
-        && player.x < portal.x + 0.9
-        && player.y + player.h > portal.y
-        && player.y < portal.y + portal.h;
-      if (overlap) {
-        game.mode = MODE_WON;
-        if (game.audio) game.audio.win();
-      }
-    }
-
-    run.time += dt;
-    if (run.messageTime > 0) run.messageTime = Math.max(0, run.messageTime - dt);
-  };
-
-  game.reset();
-  return game;
+  }
 }
